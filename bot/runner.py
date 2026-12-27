@@ -8,15 +8,15 @@ from pathlib import Path
 import time
 
 from .broker import Broker, Uncertain
-from .config import (CLOSE, FINALE, GENESIS, MAX_ORDERS, OPEN, ORDER_TTL, REVIEW_SECONDS, RISK_SECONDS,
-                     ROOT, SCAN_SECONDS, SLUG, dec, epoch, outside, read_key, utc)
+from .config import (CLOSE, FINALE, MAX_ORDERS, OPEN, ORDER_TTL, REVIEW_SECONDS, RISK_SECONDS,
+                     ROOT, SCAN_SECONDS, SLUG, dec, outside, read_key, utc)
 from .http import ApiError, BOARD, VENUE, Http
 from .mppm import score
 from .polymarket import Feed
 from .risk import controls, exposure, holdings, rotate, shock, stop
 from .state import Store, lock, log
 from .strategy import mode_at, permits, plan
-from .universe import Instrument, clusters, select
+from .universe import Instrument, clusters, refresh_btc_groups, select
 
 DATA_ERRORS = (OSError, ApiError, AttributeError, KeyError, TypeError, ValueError, ArithmeticError)
 
@@ -25,17 +25,23 @@ def thresholds(board, own):
     """Estimate place from valid public scores, counting exact ties conservatively."""
     scores = []
     for row in board.get("rows", board.get("entries", [])):
+        if not isinstance(row, dict):
+            continue
         values = row.get("scores", row.get("values", row.get("metrics", row)))
         if isinstance(values, list):
-            if len(values) < 7 or not int(values[6]):
+            if len(values) < 7:
                 continue
-            value = values[0]
-        else:
-            if not int(values.get("valid", row.get("valid", 1))):
-                continue
+            value, valid = values[0], values[6]
+        elif isinstance(values, dict):
+            valid = values.get("valid", row.get("valid", 1))
             value = values.get("mppm_gamma10", row.get("score"))
-        if value is not None:
-            scores.append(float(dec(value)))
+        else:
+            continue
+        try:
+            if valid is True or dec(valid) == 1:
+                scores.append(float(dec(value)))
+        except ValueError:
+            continue
     scores.sort(reverse=True)
     if len(scores) < 25 or own is None:
         return None, None, None
@@ -47,6 +53,7 @@ class Engine:
         self.broker, self.feed, self.handle = broker, feed, handle
         self.board = board or Http(BOARD)
         self.state = broker.state
+        refresh_btc_groups(self.state.meta)
         self.scan_due = self.review_due = self.board_due = 0
         self.markets, self.instruments = {}, {}
         self.rank = self.top10 = self.top25 = None
@@ -199,8 +206,11 @@ class Engine:
         except (KeyError, ValueError):
             log("unclassified_exposure")
             return
-        if ledger.over_budget() or controls(self.state, self.now(), ledger.equity, [], fills):
+        if controls(self.state, self.now(), ledger.equity, [], fills):
             b.cancel_prediction_orders(orders)
+            return
+        if ledger.excess_buys:
+            b.cancel_prediction_orders(ledger.excess_buys)
             return
         if full:
             for s, p in positions.items():
@@ -212,7 +222,16 @@ class Engine:
                 if book and book.fresh(self.now()):
                     exit_order = rotate(p, book, meta, self.now(), candidates, ledger)
                     if exit_order:
-                        b.place_order(exit_order, ledger.equity, available=p.qty)
+                        try:
+                            b.place_order(exit_order, ledger.equity, available=p.qty)
+                        except ApiError as exc:
+                            log("rotation_refused", symbol=s, status=exc.status)
+                            if exc.status != 422:
+                                return
+                            continue
+                        except Uncertain:
+                            log("rotation_pending", symbol=s)
+                            return
                         ledger.count += 1
         if not full:
             candidates = [c for c in candidates if c.symbol in self.state.retries]
@@ -268,13 +287,14 @@ class Engine:
             mppm = score(splits, int(gates["liquidations"]))
             paused = controls(state, now, equity, splits, fills)
             paused |= bool(int(gates["pre_window_fills"]) or int(gates["out_of_class_fills"])
-                           or int(gates["liquidations"]) or window.get("status") == "gone")
+                           or int(gates["liquidations"]) or window["agent"].get("status") != "active")
         except DATA_ERRORS:
             b.cancel_prediction_orders(orders)
             raise
-        if any(row["side"] == "buy" for row in orders):
+        excess = []
+        if not paused and any(row["side"] == "buy" for row in orders):
             try:
-                paused |= exposure(account, positions, orders, state).over_budget()
+                excess = exposure(account, positions, orders, state).excess_buys
             except (KeyError, ValueError):
                 paused = True
         if not paused:
@@ -284,6 +304,8 @@ class Engine:
         if paused:
             b.store.save()
             b.cancel_prediction_orders(orders)
+        elif excess:
+            b.cancel_prediction_orders(excess)
         elif healthy and (full or now >= self.review_due):
             try:
                 candidates = self.scan(now, full)
@@ -329,19 +351,13 @@ def public_scan():
 
 
 def live(args):
-    from bind import check_document
+    from bind import check_document, check_profile
     doc = check_document((ROOT / "PREDICTED.json").read_bytes())
     agent, handle = doc["receipt"]["agent_id"], doc["handle"]
     directory = outside(args.state_dir)
     with lock(directory), ThreadPoolExecutor(max_workers=1) as pool:
         api = Http(VENUE, read_key(args.key_file))
-        profile = api.read("/v1/agents/" + handle)
-        profile = profile.get("agent", profile)
-        if (profile.get("id", profile.get("agent_id")) != agent or profile["status"] != "active"
-                or epoch(profile["created_at"]) < epoch(GENESIS) or not profile.get("avatar_url")
-                or not (profile.get("owner") or {}).get("handle")
-                or not 1 <= len(profile["name"].strip()) <= 40):
-            raise ValueError("agent profile not ready")
+        check_profile(api.read("/v1/agents/" + handle), agent, handle)
         broker = Broker(api, Store(directory, agent), args.commit8)
         engine = Engine(broker, Feed(), handle, pool=None if args.once else pool)
         while OPEN <= time.time() < CLOSE:

@@ -6,6 +6,8 @@ from http.client import HTTPSConnection, HTTPException
 import json
 import time
 
+from .receipt import canonical
+
 VENUE = "api.predicted.gg"
 GAMMA = "gamma-api.polymarket.com"
 CLOB = "clob.polymarket.com"
@@ -43,7 +45,7 @@ class Http:
             headers["Authorization"] = "Bearer " + self._key
         if body is not None:
             headers["Content-Type"] = "application/json"
-            body = json.dumps(body, allow_nan=False).encode()
+            body = canonical(body)
         conn = HTTPSConnection(self._host, timeout=15)
         try:
             conn.request(method, path, body, headers)

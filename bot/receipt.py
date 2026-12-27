@@ -11,6 +11,7 @@ import re
 
 from .config import epoch
 
+RECEIPT_DOMAIN = "copytrade-receipt-v1"
 P = 2**255 - 19
 L = 2**252 + 27742317777372353535851937790883648493
 D = -121665 * pow(121666, -1, P) % P
@@ -78,14 +79,18 @@ def canonical(data):
                       allow_nan=False).encode()
 
 
-def verify_receipt(receipt, keys, domain=""):
-    """The domain, if specified by the venue, is a line before the JSON."""
+def verify_receipt(receipt, keys, domain=RECEIPT_DOMAIN):
+    """Verify the domain-separated v1 receipt with a key valid at server_time."""
+    if domain != RECEIPT_DOMAIN or not isinstance(keys, list) or not keys:
+        raise ValueError("invalid receipt domain or signing key list")
     signed = dict(receipt)
     signature = binary(signed.pop("signature"), 64)
     when = epoch(signed["server_time"])
-    prefix = (domain + "\n").encode() if domain else b""
+    message = (domain + "\n").encode() + canonical(signed)
     for key in keys:
-        if key.get("key_id") != signed["key_id"]:
+        if (not isinstance(key, dict) or key.get("key_id") != signed["key_id"]
+                or key.get("purpose") not in (None, "receipt")
+                or key.get("algorithm") not in (None, "ed25519")):
             continue
         start = key.get("valid_from") or key.get("not_before")
         end = key.get("valid_until") or key.get("not_after") or key.get("valid_to")
@@ -94,6 +99,6 @@ def verify_receipt(receipt, keys, domain=""):
         if key.get("revoked_at") and when >= epoch(key["revoked_at"]):
             continue
         public = binary(key["public_key"], 32)
-        if verify_ed25519(public, prefix + canonical(signed), signature):
+        if verify_ed25519(public, message, signature):
             return
     raise ValueError("no verified signature for this key and time")

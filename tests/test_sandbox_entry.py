@@ -16,9 +16,10 @@ AGENT = "ag_abcdefghijklmnopqrstuvwxyz"
 def fixture():
     # Deliberately unsigned. This sample can only exercise structural checks.
     nonce = bind_nonce("abc", AGENT)
-    order = dict(FIXED, id="example", agent_id=AGENT, client_order_id=nonce, filled_qty="0")
+    request = dict(FIXED, client_order_id=nonce)
+    order = dict(request, id="example", agent_id=AGENT, filled_qty="0")
     receipt = dict(client_order_id=nonce, version=1, order_id="example", agent_id=AGENT,
-                   signature="unsigned-sandbox-fixture", body_hash=hashlib.sha256(canonical(order)).hexdigest())
+                   signature="unsigned-sandbox-fixture", body_hash=hashlib.sha256(canonical(request)).hexdigest())
     return dict(handle="offline", order=order, receipt=receipt)
 
 
@@ -70,6 +71,8 @@ class Entry(unittest.TestCase):
             check_document(canonical(doc))
         doc = fixture()
         doc["order"]["seq"] = 42
+        self.assertEqual(check_document(canonical(doc)), doc)
+        doc["receipt"]["body_hash"] = hashlib.sha256(canonical(doc["order"])).hexdigest()
         with self.assertRaises(ValueError):
             check_document(canonical(doc))
 

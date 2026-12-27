@@ -36,23 +36,44 @@ TOPICS = {
     "FED_RATE": r"fed|fomc|federal reserve|powell",
     "VENEZUELA": r"venezuela|venezuelan|maduro",
 }
+BTC_GROUPS = {"BTC_UP", "BTC_DOWN"}
+
+
+def market_words(*slugs):
+    return re.sub("[^a-z0-9]+", " ", " ".join(slugs).lower()).strip()
+
+
+def btc_directions(symbol, words):
+    down = bool(re.search(r"\b(?:below|under|dip|down|fall|drop|lower|less)\b", words))
+    up = bool(re.search(r"\b(?:above|over|up|exceed|higher|rise|reach)\b", words))
+    if up == down:
+        return BTC_GROUPS
+    if symbol.endswith("_NO.POLYMARKET"):
+        down = not down
+    return {"BTC_DOWN" if down else "BTC_UP"}
+
+
+def refresh_btc_groups(metadata):
+    """Reclassify saved BTC exposure from the original slugs, even after delisting."""
+    for symbol, meta in metadata.items():
+        groups = set(meta.get("groups", ()))
+        if groups.isdisjoint(BTC_GROUPS):
+            continue
+        slugs = [g.split(":", 1)[1] for g in groups if g.startswith(("market:", "series:"))]
+        directions = btc_directions(symbol, market_words(*slugs))
+        meta["groups"] = tuple(sorted((groups - BTC_GROUPS) | directions))
 
 
 def clusters(m: Market) -> tuple[str, ...]:
     groups = {"event:" + m.event, "market:" + m.slug}
     if m.group:
         groups.add("risk:" + m.group)
-    words = re.sub("[^a-z0-9]+", " ", (m.slug + " " + m.event_slug).lower()).strip()
+    words = market_words(m.slug, m.event_slug)
     for topic, pattern in TOPICS.items():
         if re.search(r"\b(?:" + pattern + r")\b", words):
             groups.add(topic)
     if re.search(r"\b(?:btc|bitcoin)\b", words):
-        down = bool(re.search(r"\b(?:below|under|dip|down|fall|drop|lower|less)\b", words))
-        up = bool(re.search(r"\b(?:above|over|up|exceed|higher|rise|reach)\b", words))
-        if up == down:
-            groups.update(("BTC_UP", "BTC_DOWN"))
-        else:
-            groups.add("BTC_DOWN" if down else "BTC_UP")
+        groups.update(btc_directions(m.symbol, words))
     if m.event_slug:
         groups.add("series:" + m.event_slug.lower())
     # Same game with separate moneyline, spread and total markets.

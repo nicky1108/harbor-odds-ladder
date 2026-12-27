@@ -54,20 +54,24 @@ class Venue:
         self.reads = []
         self.instrument_rows = []
         self.equity = "100000"
+        self.cash = None
         self.fills = 0
+        self.agent = dict(id="agent", status="active")
         self.cancel_pending = False
         self.on_post = None
 
     def read(self, path):
         self.reads.append(path)
         if path == "/v1/account":
-            return dict(equity=self.equity, cash=self.equity, agent_id="agent")
+            return dict(equity=self.equity, cash=self.cash if self.cash is not None else self.equity,
+                        agent_id="agent")
         if path.startswith("/v1/instruments"):
             return dict(items=self.instrument_rows)
         if path.startswith("/v1/positions"):
             return dict(items=[r.copy() for r in self.positions])
         if "/window?" in path:
-            return dict(gates=dict(window_fills=self.fills, orders_accepted=len(self.buys),
+            return dict(agent=self.agent, asset_class="prediction",
+                        gates=dict(window_fills=self.fills, orders_accepted=len(self.buys),
                                    tagged_orders=len(self.buys), liquidations=0,
                                    pre_window_fills=0, out_of_class_fills=0),
                         splits=[{"day": utc(self.clock())[:10], "open_equity": "100000",

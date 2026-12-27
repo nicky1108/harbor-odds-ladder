@@ -5,14 +5,16 @@ import re
 import time
 from urllib.parse import quote, urlencode
 
-from .config import (CLASS, CLOSE, END, HANDLE, MAX_ORDERS, OPEN, SCAN_SECONDS, START, TAG,
-                     ZERO, dec, epoch, is_contract)
+from .config import (CLASS, CLOSE, END, HANDLE, MAX_ORDERS, OPEN, RISK_SECONDS, SCAN_SECONDS,
+                     START, TAG, ZERO, dec, epoch, is_contract)
 from .http import ApiError
 from .risk import remaining
-from .strategy import can_take
+from .state import log
+from .strategy import Intent, can_take
 from .universe import Instrument
 
 TERMINAL = {"filled", "canceled", "cancelled", "expired", "rejected", "refused", "closed"}
+MISSING_GRACE = 60
 
 
 def managed(row):
@@ -70,9 +72,9 @@ class Broker:
         self.starting = True
         self.blocked = False
 
-    def pages(self, path):
+    def pages(self, path, param="cursor"):
         cursors = set()
-        base = path + ("&" if "?" in path else "?") + "cursor="
+        base = path + ("&" if "?" in path else "?") + param + "="
         while True:
             page = self.api.read(path)
             if not isinstance(page.get("items"), list):
@@ -81,10 +83,10 @@ class Broker:
             if not page.get("has_more"):
                 return
             cursor = page.get("next_cursor")
-            if not cursor or cursor in cursors:
+            if type(cursor) not in (int, str) or cursor == "" or str(cursor) in cursors:
                 raise ValueError("broken pagination")
-            cursors.add(cursor)
-            path = base + quote(cursor, safe="")
+            cursors.add(str(cursor))
+            path = base + quote(str(cursor), safe="")
 
     def instruments(self):
         self.listed = {}
@@ -113,15 +115,18 @@ class Broker:
             raise ValueError("invalid handle")
         query = urlencode({"from": START, "to": END, "class": CLASS})
         data = self.api.read(f"/v1/agents/{handle}/window?{query}")
-        if (data.get("agent_id", self.state.agent) != self.state.agent
+        if ((data.get("agent") or {}).get("id") != self.state.agent
                 or data.get("asset_class", CLASS) != CLASS):
             raise ValueError("wrong window")
         return data
 
     def lookup(self, cid):
-        page = self.api.read("/v1/orders?client_order_id=" + quote(cid, safe=""))
-        rows = page["items"] if "items" in page else [page.get("order") or page]
-        return next((r for r in rows if r.get("client_order_id") == cid and managed(r)), None)
+        path = "/v1/orders?client_order_id=" + quote(cid, safe="")
+        for row in self.pages(path, param="before"):
+            if row.get("client_order_id") != cid or not managed(row):
+                raise ValueError("wrong order returned for client ID")
+            return row
+        return None
 
     def observe(self, row):
         cid, s = row["client_order_id"], row["symbol"]
@@ -138,6 +143,61 @@ class Broker:
                         "at": epoch(row["accepted_at"]) if row.get("accepted_at") else 0}
                 self.state.orders[cid] = item
             item["pending"] = False
+            for field in ("body", "missing_since", "retry_at"):
+                item.pop(field, None)
+
+    def _can_replay_stop(self, cid, item):
+        """Revalidate the persisted wire request against the remaining position."""
+        body, symbol = item["body"], item["symbol"]
+        position = next((p for p in self.positions() if p["symbol"] == symbol
+                         and p.get("asset_class") == CLASS), None)
+        qty, now = dec(body["qty"]), self.clock()
+        if not position or qty > dec(position["qty"]) or not OPEN <= now < CLOSE:
+            return False
+        price = dec(body["limit_price"]) if "limit_price" in body else None
+        intent = Intent(symbol, "sell", qty, price, "stop")
+        if (item["side"] != "sell"
+                or payload(intent, cid, ZERO, now, available=position["qty"]) != body):
+            raise ValueError("invalid journaled stop")
+        return True
+
+    def _recover_missing(self, cid, open_rows):
+        """Called only after a complete open-order scan and a negative ID lookup."""
+        item = self.state.orders[cid]
+        if not item.get("pending"):
+            # A previously observed order still needs a confirmed terminal state.
+            self.blocked = True
+            return None
+        now = int(self.clock())
+        since = item.setdefault("missing_since", now)
+        body, symbol = item.get("body"), item["symbol"]
+        if (item["kind"] == "stop" and body and OPEN <= now < CLOSE
+                and not any(row.get("symbol") == symbol for row in open_rows)):
+            if now < item.get("retry_at", 0):
+                self.blocked = True
+                return None
+            if self._can_replay_stop(cid, item):
+                item["retry_at"] = int(self.clock()) + RISK_SECONDS
+                del item["missing_since"]  # A new uncertain attempt needs fresh evidence.
+                self.store.save()
+                try:
+                    row = self._submit(body)
+                except Uncertain:
+                    return None
+                except ApiError as exc:
+                    item["missing_since"] = since
+                    log("stop_retry_refused", symbol=symbol, status=exc.status)
+                else:
+                    item["at"] = now
+                    return row
+        # Never replay a stale entry or rotation. Require separate successful
+        # negative lookups spanning the grace period, including after restart.
+        if now - since >= MISSING_GRACE:
+            del self.state.orders[cid]
+            log("pending_not_found", symbol=symbol, kind=item["kind"])
+        else:
+            self.blocked = True
+        return None
 
     def reconcile(self):
         self.state.sync_seq(({"client_order_id": cid} for cid in self.state.orders), self.clock())
@@ -145,7 +205,7 @@ class Broker:
             recent = self.api.read("/v1/orders?limit=200")["items"]
             self.state.sync_seq(recent, self.clock())
             self.starting = False
-        rows = list(self.pages("/v1/orders?status=open&limit=200"))
+        rows = list(self.pages("/v1/orders?status=open&limit=200", param="before"))
         self.state.sync_seq(rows, self.clock())
         self.blocked = False
         result = {}
@@ -159,10 +219,15 @@ class Broker:
                 result[row["client_order_id"]] = row
         for cid in list(self.state.orders):
             if cid not in result:
-                row = self.lookup(cid)
-                if row is None:
+                try:
+                    row = self.lookup(cid)
+                except (OSError, ApiError):
                     self.blocked = True
                     continue
+                if row is None:
+                    row = self._recover_missing(cid, rows)
+                    if row is None:
+                        continue
                 self.observe(row)
                 if row.get("status") not in TERMINAL:
                     result[cid] = row
@@ -235,39 +300,56 @@ class Broker:
             state.meta[s] = dict(tier=c.tier, groups=c.groups, tick=str(c.instrument.tick),
                                  token=c.market.token, end=c.market.end, price=str(intent.price))
             state.hints.pop(s, None)
-        state.orders[cid] = dict(symbol=s, at=now, side=intent.side, kind=intent.kind, pending=True)
+        state.orders[cid] = dict(symbol=s, at=now, side=intent.side, kind=intent.kind,
+                                 pending=True, body=body)
         self.store.save()  # durable before the network write
-        order = None
-        for attempt in range(2):
-            try:
-                accepted = self.api.request("POST", "/v1/orders", body)
-                if isinstance(accepted, dict):
-                    order = accepted.get("order")
-            except ApiError as exc:
-                if exc.status in (429, 503):
-                    self.sleep(max(1, exc.retry_after))
-                if exc.status == 429 and exc.details.get("outcome") != "unknown":
-                    order = self.lookup(cid)
-                    if not order:
-                        # A definite rate rejection alone can be retried, once, with
-                        # the original tag, payload and a still-current snapshot.
-                        if not attempt and self.clock() - now < 5 and self.clock() < CLOSE:
-                            continue
-                        state.orders.pop(cid)
-                        self.store.save()
-                        raise
-                if exc.status in (400, 401, 403, 404, 422):
-                    state.orders.pop(cid)
-                    self.refused(intent, exc.details)
-                    raise
-            except OSError:
-                pass
-            break
-        if not isinstance(order, dict) or not managed(order) or order.get("client_order_id") != cid:
-            order = self.lookup(cid)
-            if not order:
-                self.blocked = True
-                raise Uncertain(cid)
+        try:
+            order = self._submit(body)
+        except ApiError as exc:
+            del state.orders[cid]
+            if exc.status == 422:
+                self.refused(intent, exc.details)
+            else:
+                self.store.save()
+            raise
         self.observe(order)
         self.store.save()
         return order
+
+    def _submit(self, body):
+        """Return a matched order, raise ApiError on rejection, or retain an uncertain write."""
+        cid, started = body["client_order_id"], self.clock()
+        for attempt in range(2):
+            rejection = None
+            try:
+                accepted = self.api.request("POST", "/v1/orders", body)
+            except ApiError as exc:
+                if exc.status in (429, 503):
+                    self.sleep(max(1, exc.retry_after))
+                if exc.details.get("outcome") != "unknown":
+                    if exc.status in (400, 401, 403, 404, 422):
+                        raise
+                    if exc.status in (429, 503):
+                        rejection = exc
+            except OSError:
+                pass
+            else:
+                order = accepted.get("order") if isinstance(accepted, dict) else None
+                if isinstance(order, dict) and managed(order) and order["client_order_id"] == cid:
+                    return order
+            try:
+                order = self.lookup(cid)
+            except (ApiError, OSError, ValueError) as exc:
+                # A failed read is never evidence of a rejected write.
+                self.blocked = True
+                raise Uncertain(cid) from exc
+            if order:
+                return order
+            if rejection is None:
+                break
+            if attempt or self.clock() - started >= 5 or self.clock() >= CLOSE:
+                raise rejection
+        self.state.orders[cid]["missing_since"] = int(self.clock())
+        self.blocked = True
+        self.store.save()
+        raise Uncertain(cid)

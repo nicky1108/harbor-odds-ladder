@@ -7,6 +7,11 @@ from decimal import Decimal as D, ROUND_CEILING
 from .config import (CLASS, CLUSTER, FINALE, MAX_ORDERS, MAX_REQUOTES, RESERVE,
                      RISKY_CLUSTER, TIERS, ZERO, dec, floor_to)
 
+# Size against buffered totals, so adding more tickets cannot consume the buffer.
+ENTRY_FACTOR = D(".985")
+# Allow small equity drift on existing local allocations only.
+RESTING_FACTOR = D(".995")
+
 
 @dataclass(frozen=True)
 class Intent:
@@ -59,6 +64,7 @@ class Ledger:
         self.tiers, self.groups, self.risky = (defaultdict(D) for _ in range(3))
         self.cost = defaultdict(D)
         self.event_symbols = defaultdict(set)
+        self.excess_buys = []
 
     def charge(self, symbol, tier, groups, amount, resting=False):
         if amount < 0 or tier not in TIERS or not groups:
@@ -78,27 +84,33 @@ class Ledger:
                 self.risky[group] += amount
 
     def over_budget(self):
+        """Portfolio-wide constraints. Local limits only restrict the affected allocation."""
         eq = self.equity
         return (self.count > MAX_ORDERS
                 or self.used > eq * (1 - RESERVE) or self.cash - self.resting < eq * RESERVE
-                or any(len(names) > 1 for names in self.event_symbols.values())
-                or any(x > eq * TIERS[t].single for (_, t), x in self.cost.items())
-                or any(x > eq * TIERS[t].total for t, x in self.tiers.items())
-                or any(x > eq * CLUSTER for x in self.groups.values())
-                or any(x > eq * RISKY_CLUSTER for x in self.risky.values()))
+                or any(len(names) > 1 for names in self.event_symbols.values()))
 
-    def budget(self, c):
-        if (self.count >= MAX_ORDERS or c.symbol in self.symbols
-                or self.events.intersection(c.groups)):
+    def capacity(self, symbol, tier, groups, *, resting):
+        if self.count >= MAX_ORDERS:
             return ZERO
-        eq, tier = self.equity, TIERS[c.tier]
-        caps = [eq * tier.single, eq * tier.total - self.tiers[c.tier],
-                eq * (1 - RESERVE) - self.used, self.cash - self.resting - eq * RESERVE]
-        for group in c.groups:
+        eq = self.equity / RESTING_FACTOR if resting else self.equity * ENTRY_FACTOR
+        gross = self.equity if resting else eq
+        limits = TIERS[tier]
+        caps = [eq * limits.single - self.cost[symbol, tier], eq * limits.total - self.tiers[tier],
+                gross * (1 - RESERVE) - self.used, self.cash - self.resting - self.equity * RESERVE]
+        for group in groups:
+            # A partially filled order shares its event with its own position.
+            if group in self.events and self.event_symbols[group] - {symbol}:
+                return ZERO
             caps.append(eq * CLUSTER - self.groups[group])
-            if c.tier != 1:
+            if tier != 1:
                 caps.append(eq * RISKY_CLUSTER - self.risky[group])
         return max(ZERO, min(caps))
+
+    def budget(self, c):
+        if c.symbol in self.symbols or self.over_budget():
+            return ZERO
+        return self.capacity(c.symbol, c.tier, c.groups, resting=False)
 
 
 def ladder(candidates):

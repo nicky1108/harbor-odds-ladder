@@ -61,10 +61,59 @@ class Strategy(unittest.TestCase):
                 enumerate([(".990",".989"),(".95",".94"),(".9",".89")]*20)]
         self.orders(rows)
         self.assertLessEqual(self.ledger.used, 82000)
-        self.assertGreater(self.ledger.used, 81990)
+        self.assertLessEqual(self.ledger.used, 80770)
+        self.assertGreater(self.ledger.used, 80769)
+        for (_, tier), amount in self.ledger.cost.items():
+            self.assertLessEqual(amount, TIERS[tier].single * 98500)
         for t, x in self.ledger.tiers.items():
-            self.assertLessEqual(x, TIERS[t].total * 100000)
+            self.assertLessEqual(x, TIERS[t].total * 98500)
         self.assertLessEqual(self.ledger.count, 30)
+
+    def test_filled_cluster_or_tier_drift_only_blocks_that_allocation(self):
+        self.ledger = Ledger(D(99500), D(50000))
+        for i in range(2):
+            c = pick(f"cuba-{i}")
+            self.ledger.charge(c.symbol, 1, c.groups, D(3000))
+        self.assertFalse(self.ledger.over_budget())
+        self.assertEqual(self.ledger.budget(pick("cuba-new")), 0)
+        self.assertGreater(self.ledger.budget(pick("ice")), 0)
+        for i in range(10):
+            c = pick(f"market-{i}")
+            self.ledger.charge(c.symbol, 1, c.groups, D(4400))
+        self.assertFalse(self.ledger.over_budget())
+        self.assertEqual(self.ledger.budget(pick("ice")), 0)
+        self.assertGreater(self.ledger.budget(pick("snow", ".95", ".94")), 0)
+
+    def test_excess_reservations_are_selective_and_still_charged(self):
+        first, related = pick("cuba-1"), pick("cuba-2")
+        conflict, other = pick("snow", event="cuba-1"), pick("ice")
+        orders = []
+        for i, c in enumerate((first, related, conflict, other)):
+            self.state.meta[c.symbol] = dict(tier=1, groups=c.groups)
+            orders.append(dict(symbol=c.symbol, side="buy", qty="4000", limit_price=".98", seq=i))
+        ledger = exposure(dict(equity="100000", cash="100000"), {}, orders[::-1], self.state)
+        self.assertEqual(ledger.excess_buys, [orders[1], orders[2]])
+        self.assertEqual(ledger.count, 4)
+        self.assertEqual(ledger.resting, D("15695.68"))
+        self.assertEqual(ledger.used, ledger.resting)
+
+    def test_partial_buy_shares_its_event_and_hard_gross_limit(self):
+        c = pick()
+        self.state.meta[c.symbol] = dict(tier=1, groups=c.groups)
+        position = Position(c.symbol, D(1000), D(".98"), D(".98"), 1, NOW)
+        row = dict(symbol=c.symbol, side="buy", qty="4000", filled_qty="1000", limit_price=".98")
+        positions = {c.symbol: position}
+        account = dict(equity="100000", cash="23000")
+        ledger = exposure(account, positions, [row], self.state)
+        self.assertFalse(ledger.excess_buys)
+        self.assertEqual(ledger.used, D("3922.94"))
+        for i in range(18):
+            held = pick(f"held-{i}")
+            positions[held.symbol] = replace(position, symbol=held.symbol, qty=D(4500))
+            self.state.meta[held.symbol] = dict(tier=1 if i < 10 else 2, groups=held.groups)
+        ledger = exposure(account, positions, [row], self.state)
+        self.assertGreater(ledger.used, 82000)
+        self.assertEqual(ledger.excess_buys, [row])
 
     def test_guard_latches_through_fourteen(self):
         for t, fills, expected in [(GUARD-1,2,False), (GUARD,11,True),
@@ -106,6 +155,16 @@ class Strategy(unittest.TestCase):
         self.assertFalse(permits("lock", 1, D(".987")))
         self.assertEqual(thresholds({"rows":[{"mppm_gamma10":i} for i in range(30)]}, 21.5),
                          (9,20,5))
+
+    def test_unscored_entries_do_not_poison_ranking(self):
+        entries = [dict(values={"mppm_gamma10": str(i), "valid": "1.0"}) for i in range(24)]
+        entries.append(dict(values=[24, None, None, None, None, None, 1]))
+        entries.extend([None, {}, dict(values=None), dict(values="pending"), dict(values=[]),
+                        dict(values=[90, 0, 0, 0, 0, 0, "bad"]), dict(values={"valid": None}),
+                        dict(values={"mppm_gamma10": "NaN"}), dict(values={"mppm_gamma10": "bad"}),
+                        dict(values={"mppm_gamma10": "99", "valid": "0.0"})])
+        self.assertEqual(thresholds(dict(entries=entries), 20.5), (5, 15, 0))
+        self.assertEqual(thresholds(dict(entries=entries[1:]), 20.5), (None, None, None))
 
     def test_fee_and_delayed_book_replay(self):
         self.assertEqual(fee(D(".95"), D(1000), False), D("2.375"))

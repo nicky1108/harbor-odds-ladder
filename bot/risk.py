@@ -58,15 +58,29 @@ def exposure(account, positions, orders, state):
     equity = dec(account["equity"])
     invested = sum((p.qty * p.entry for p in positions.values()), ZERO)
     cash = dec(account.get("cash", account.get("cash_balance", equity - invested)))
-    ledger = Ledger(equity, cash, len(orders))
+    buys = [row for row in orders if row["side"] == "buy"]
+    ledger = Ledger(equity, cash, len(orders) - len(buys))
     for s, p in positions.items():
         meta = state.meta[s]
         ledger.charge(s, meta["tier"], meta["groups"], p.qty * p.entry)
-    for row in orders:
-        if row["side"] == "buy":
-            s = row["symbol"]
-            meta, px, qty = state.meta[s], dec(row["limit_price"]), remaining(row)
-            ledger.charge(s, meta["tier"], meta["groups"], px * qty + fee(px, qty, False), True)
+    # Keep older reservations first. An oversized order must not cause unrelated
+    # orders to be selected for cancellation as well.
+    deferred = []
+    for row in sorted(buys, key=lambda r: (r.get("accepted_at", ""), r.get("seq", 0))):
+        s = row["symbol"]
+        meta, px, qty = state.meta[s], dec(row["limit_price"]), remaining(row)
+        amount = px * qty + fee(px, qty, False)
+        allocation = (s, meta["tier"], meta["groups"])
+        if amount > ledger.capacity(*allocation, resting=True):
+            ledger.excess_buys.append(row)
+            deferred.append((*allocation, amount))
+        else:
+            ledger.charge(*allocation, amount, resting=True)
+            ledger.count += 1
+    # Until cancellation is confirmed the full cost and order count are at risk.
+    for allocation in deferred:
+        ledger.charge(*allocation, resting=True)
+        ledger.count += 1
     return ledger
 
 

@@ -88,11 +88,26 @@ class Universe(unittest.TestCase):
                                ("ai-model","AI_MODEL_2026"), ("iran", "IRAN_ISRAEL"),
                                ("israel","IRAN_ISRAEL"), ("ukraine","RUSSIA_UKRAINE"),
                                ("fed-rate","FED_RATE"), ("venezuela","VENEZUELA")]:
-            self.assertIn(expected, pick(slug).groups)
+            self.assertIn(expected, pick(slug, side="YES").groups)
         c = pick("nba-lal-uta-2026-12-30-spread", event="42", group="7")
         self.assertIn("game:nba lal uta 2026 12 30", c.groups)
         self.assertIn("risk:7", c.groups)
         self.assertIn("event:42", c.groups)
+
+    def test_bitcoin_direction_includes_contract_side(self):
+        long = [pick("bitcoin-above-46k", side="YES"), pick("will-bitcoin-dip-to-44k", side="NO")]
+        short = [pick("btc-reach-48k", side="NO"), pick("btc-below-45k", side="YES")]
+        for c in long + short:
+            self.assertEqual({"BTC_UP", "BTC_DOWN"}.intersection(c.groups),
+                             {"BTC_UP" if c in long else "BTC_DOWN"})
+        for side in ("YES", "NO"):
+            self.assertTrue({"BTC_UP", "BTC_DOWN"}.issubset(pick("btc-up-or-down", side=side).groups))
+        ledger = Ledger(D(100000), D(100000))
+        orders = list(plan(long + short, ledger, State("a"), NOW, "normal", 0))
+        self.assertEqual(len(orders), 4)
+        for group in ("BTC_UP", "BTC_DOWN"):
+            self.assertLessEqual(ledger.groups[group], 6000)
+            self.assertGreater(ledger.groups[group], 5900)
 
     def test_overlapping_caps_and_dedup(self):
         ledger = Ledger(D(100000), D(100000))

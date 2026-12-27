@@ -162,6 +162,29 @@ class Boundary(unittest.TestCase):
         self.assertEqual(self.b.instruments(), {})
         self.assertTrue(self.b.api.read.call_args.args[0].endswith("&cursor=%2Fpage%202"))
 
+    def test_integer_order_cursors_across_short_and_empty_pages(self):
+        first = self.place()
+        last = dict(first, symbol=pick("ice").symbol, client_order_id=self.cid)
+        self.b.api.read = Mock(side_effect=[
+            dict(items=[first]),  # startup high-water mark
+            dict(items=[first], has_more=True, next_cursor=2**53 + 1),
+            dict(items=[], has_more=True, next_cursor=21),
+            dict(items=[last], has_more=False)])
+        self.assertEqual(self.b.reconcile(), [first, last])
+        path = "/v1/orders?status=open&limit=200"
+        self.assertEqual([call.args[0] for call in self.b.api.read.call_args_list],
+                         ["/v1/orders?limit=200", path, path + "&before=9007199254740993",
+                          path + "&before=21"])
+
+    def test_lookup_requires_complete_pagination(self):
+        for cursor in (None, "", False, 42):
+            with self.subTest(cursor=cursor), self.assertRaises(ValueError):
+                self.b.api.read = Mock(return_value=dict(items=[], has_more=True, next_cursor=cursor))
+                self.b.lookup(self.cid)
+        self.b.api.read = Mock(return_value={})
+        with self.assertRaises(ValueError):
+            self.b.lookup(self.cid)
+
     def test_transport_backoff_and_no_credential_to_public_feeds(self):
         waits = []
         http = Http(VENUE, sleep=waits.append)
