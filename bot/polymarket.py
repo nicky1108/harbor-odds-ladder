@@ -38,7 +38,7 @@ class Market:
 @dataclass(frozen=True)
 class Book:
     bid: D
-    ask: D
+    ask: D | None
     bid_depth: D
     ask_depth: D
     ask_qty: D
@@ -47,10 +47,12 @@ class Book:
     tick: D | None = None
 
     def fresh(self, now):
-        return -5 <= now - self.at <= STALE_SECONDS and 0 < self.bid < self.ask < 1
+        return (self.ask is not None and 0 < self.bid < self.ask < 1
+                and -5 <= now - self.at <= STALE_SECONDS)
 
 
-def parse_book(row, now):
+def parse_book(row, now, *, keep_bid=False):
+    """Keep quiet or bid-only snapshots for D1 without making them fresh."""
     def levels(side):
         totals = {}
         for level in row[side]:
@@ -60,16 +62,20 @@ def parse_book(row, now):
         return sorted(totals.items(), reverse=side == "bids")[:3]
 
     bids, asks = levels("bids"), levels("asks")
-    if not bids or not asks:
+    if not bids:
         return None
     stamp = int(row.get("timestamp") or now)
     if stamp > 10**11:
         stamp //= 1000
-    book = Book(bids[0][0], asks[0][0], sum(p * q for p, q in bids),
-                sum(p * q for p, q in asks), asks[0][1], stamp,
+    bid = bids[0][0]
+    ask, ask_qty = asks[0] if asks else (None, D(0))
+    if stamp > now + 5 or (ask is not None and bid >= ask):
+        return None
+    book = Book(bid, ask, sum(p * q for p, q in bids),
+                sum((p * q for p, q in asks), D(0)), ask_qty, stamp,
                 dec(row.get("min_order_size") or 0),
                 dec(row["tick_size"]) if row.get("tick_size") else None)
-    return book if book.fresh(now) else None
+    return book if keep_bid or book.fresh(now) else None
 
 
 def sides(m):
@@ -126,6 +132,7 @@ class Feed:
         return {s: m for s, m in matches.items() if s not in ambiguous}
 
     def books(self, tokens):
+        """Return available bids. Entries and rotations must also check Book.fresh()."""
         tokens = list(dict.fromkeys(tokens))
         found = {}
         for i in range(0, len(tokens), 100):
@@ -133,12 +140,24 @@ class Feed:
             rows = self.clob.read("/books", [{"token_id": t} for t in batch])
             if not isinstance(rows, list):
                 raise ValueError("invalid CLOB reply")
+            # An empty array is valid during settlement. Ignore individual bad
+            # records, but do not treat a list of errors as an empty market.
+            has_book_row = False
             for row in rows:
+                if (not isinstance(row, dict) or not row.get("asset_id")
+                        or not isinstance(row.get("bids"), list)
+                        or not isinstance(row.get("asks"), list)):
+                    continue
+                has_book_row = True
+                token = str(row["asset_id"])
+                if token not in batch:
+                    continue
                 try:
-                    token = str(row["asset_id"])
-                    book = parse_book(row, int(self.clock()))
-                    if token in batch and book:
-                        found[token] = book
+                    book = parse_book(row, int(self.clock()), keep_bid=True)
                 except (TypeError, ValueError, KeyError):
                     continue
+                if book:
+                    found[token] = book
+            if rows and not has_book_row:
+                raise ValueError("invalid CLOB batch")
         return found

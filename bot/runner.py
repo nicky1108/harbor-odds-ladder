@@ -176,8 +176,6 @@ class Engine:
             else:
                 self.markets = self.feed.markets(self.instruments, now)
         books = self.feed.books(m.token for m in self.markets.values())
-        if self.markets and not books:
-            raise ValueError("no fresh candidate books")
         if full:
             self.scan_due = now + SCAN_SECONDS
         return select(self.markets, self.instruments, books, self.now())
@@ -219,20 +217,19 @@ class Engine:
                     continue
                 meta = self.state.meta[s]
                 book = books.get(meta.get("token"))
-                if book and book.fresh(self.now()):
-                    exit_order = rotate(p, book, meta, self.now(), candidates, ledger)
-                    if exit_order:
-                        try:
-                            b.place_order(exit_order, ledger.equity, available=p.qty)
-                        except ApiError as exc:
-                            log("rotation_refused", symbol=s, status=exc.status)
-                            if exc.status != 422:
-                                return
-                            continue
-                        except Uncertain:
-                            log("rotation_pending", symbol=s)
+                exit_order = rotate(p, book, meta, self.now(), candidates, ledger)
+                if exit_order:
+                    try:
+                        b.place_order(exit_order, ledger.equity, available=p.qty)
+                    except ApiError as exc:
+                        log("rotation_refused", symbol=s, status=exc.status)
+                        if exc.status != 422:
                             return
-                        ledger.count += 1
+                        continue
+                    except Uncertain:
+                        log("rotation_pending", symbol=s)
+                        return
+                    ledger.count += 1
         if not full:
             candidates = [c for c in candidates if c.symbol in self.state.retries]
         for c, order in plan(candidates, ledger, self.state, self.now(), mode, fills):
@@ -266,9 +263,10 @@ class Engine:
             orders = b.reconcile()
             positions = self.positions()
         tokens = {state.meta[s]["token"] for s in positions if state.meta[s].get("token")}
+        # A successful batch can omit settled tokens or contain no tradable books.
+        healthy = True
         try:
             books = self.feed.books(tokens) if tokens else {}
-            healthy = tokens.issubset(books)
         except DATA_ERRORS:
             books, healthy = {}, False
         self.protect(positions, orders, books, equity)

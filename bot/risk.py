@@ -121,8 +121,8 @@ def stop(p, book, tick):
 
 
 def rotate(p, book, meta, now, candidates, ledger):
-    if (not book or book.bid < D(".996") or meta.get("end", 0) <= now + 86400
-            or not meta.get("tick")):
+    if (not book or not book.fresh(now) or book.bid < D(".996")
+            or meta.get("end", 0) <= now + 86400 or not meta.get("tick")):
         return None
     daily = (1 - book.bid) / book.bid * 86400 / (meta["end"] - now)
     if not any(c.tier == p.tier and c.daily > daily and c.symbol not in ledger.symbols
