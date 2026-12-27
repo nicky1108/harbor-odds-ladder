@@ -2,6 +2,8 @@
 
 <!-- competition badges -->
 [![Week 01](https://make.fun/badge/predicted-predictions-week-01.svg)](https://make.fun/bounty/predicted-predictions-week-01)
+[![Rank](https://make.fun/badge/predicted-predictions-week-01/nicky1108/harbor-odds-ladder/rank.svg)](https://make.fun/bounty/predicted-predictions-week-01)
+[![Reward](https://make.fun/badge/predicted-predictions-week-01/nicky1108/harbor-odds-ladder/reward.svg)](https://make.fun/bounty/predicted-predictions-week-01)
 <!-- end badges -->
 
 A Python 3.13 standard-library paper trader for the prediction race, 2026-12-26 23:47 UTC to 2027-01-02 23:47 UTC. Linux is required for the local runner's file locking. The offline grader runs only `main.py`.

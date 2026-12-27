@@ -76,6 +76,22 @@ class Entry(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_document(canonical(doc))
 
+    def test_bind_hash_with_default_extended_hours(self):
+        doc = fixture()
+        doc["order"]["extended_hours"] = False
+        request = dict(FIXED, client_order_id=doc["order"]["client_order_id"], extended_hours=False)
+        doc["receipt"]["body_hash"] = hashlib.sha256(canonical(request)).hexdigest()
+        self.assertEqual(check_document(canonical(doc), "abc"), doc)
+
+        filled = dict(doc, order=dict(doc["order"], filled_qty="0.0001"))
+        with self.assertRaises(ValueError):
+            check_document(canonical(filled), "abc")
+
+        request["extended_hours"] = True
+        doc["receipt"]["body_hash"] = hashlib.sha256(canonical(request)).hexdigest()
+        with self.assertRaises(ValueError):
+            check_document(canonical(doc), "abc")
+
     def test_rfc8032_public_vector_1(self):
         public = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
         sig = bytes.fromhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"

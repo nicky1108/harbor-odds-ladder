@@ -57,8 +57,13 @@ def check_document(data, account_id=None):
                 raise ValueError("wrong bind size or price")
         elif order[k] != v:
             raise ValueError("wrong bind order")
-    digest = hashlib.sha256(canonical(bind_request(nonce))).hexdigest()
-    if dec(order["filled_qty"]) or receipt["body_hash"] != digest:
+    request = bind_request(nonce)
+    # The venue may include its extended_hours default when hashing the request.
+    digests = (
+        hashlib.sha256(canonical(request)).hexdigest(),
+        hashlib.sha256(canonical(dict(request, extended_hours=False))).hexdigest(),
+    )
+    if dec(order["filled_qty"]) or receipt["body_hash"] not in digests:
         raise ValueError("unexpected fill or order hash")
     if re.search(rb"(?i)(ct_sk_|af_|bearer |api_key|claim_code|private_key)", data):
         raise ValueError("unexpected data in response")
