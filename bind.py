@@ -1,0 +1,105 @@
+"""One-time administrative binding. Never imported by the grading entry."""
+
+import argparse
+import base64
+import hashlib
+import json
+from pathlib import Path
+import re
+
+from bot.config import GENESIS, HANDLE, ROOT, SLUG, dec, epoch, outside, read_key
+from bot.http import ApiError, Http, VENUE
+from bot.receipt import canonical, verify_receipt
+from main import validate
+
+TARGET = ROOT / "PREDICTED.json"
+FIXED = dict(asset_class="crypto", symbol="BTC-USD", side="buy", type="limit",
+             qty="0.0001", limit_price="1", time_in_force="gtc")
+
+
+def bind_nonce(account_id, agent_id):
+    lines = "\n".join(("makefun predicted bind v1", SLUG, account_id, agent_id))
+    digest = hashlib.sha256(lines.encode()).digest()
+    return "mf1:" + base64.b32encode(digest).decode().lower()[:40]
+
+
+def check_document(data, account_id=None):
+    doc = validate(data)
+    order, receipt = doc["order"], doc["receipt"]
+    agent = receipt["agent_id"]
+    nonce = order["client_order_id"]
+    if (set(doc) != {"order", "receipt", "handle"} or not HANDLE.fullmatch(doc["handle"])
+            or not re.fullmatch(r"[a-z]{2,3}_[a-z2-7]{26}", agent)
+            or order["agent_id"] != agent or receipt["order_id"] != order["id"]
+            or nonce != receipt["client_order_id"] or receipt["version"] != 1
+            or account_id is not None and nonce != bind_nonce(account_id, agent)):
+        raise ValueError("binding identity mismatch")
+    for k, v in FIXED.items():
+        if k in ("qty", "limit_price"):
+            if dec(order[k]) != dec(v):
+                raise ValueError("wrong bind size or price")
+        elif order[k] != v:
+            raise ValueError("wrong bind order")
+    if dec(order["filled_qty"]) or receipt["body_hash"] != hashlib.sha256(canonical(order)).hexdigest():
+        raise ValueError("unexpected fill or order hash")
+    if re.search(rb"(?i)(ct_sk_|af_|bearer |api_key|claim_code|private_key)", data):
+        raise ValueError("unexpected data in response")
+    return doc
+
+
+def create_pending(args, pending):
+    if pending.exists() or not args.key_file:
+        raise ValueError("pending document exists or missing key path")
+    api = Http(VENUE, read_key(args.key_file))
+    account = api.read("/v1/account")
+    profile = api.read("/v1/agents/" + args.handle)
+    profile = profile.get("agent", profile)
+    if (account["agent_id"] != args.agent_id
+            or profile.get("id", profile.get("agent_id")) != args.agent_id
+            or profile["status"] != "active" or epoch(profile["created_at"]) < epoch(GENESIS)):
+        raise ValueError("invalid agent")
+    body = dict(FIXED, client_order_id=bind_nonce(args.account_id, args.agent_id))
+    accepted = api.request("POST", "/v1/orders", body)
+    data = canonical(dict(handle=args.handle, order=accepted["order"], receipt=accepted["receipt"])) + b"\n"
+    check_document(data, args.account_id)
+    with pending.open("xb") as output:
+        output.write(data)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    actions = p.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--execute-bind", action="store_true", help="submit the one official bind order")
+    actions.add_argument("--verify-only", action="store_true", help="resume verification without ordering")
+    p.add_argument("--account-id", required=True)
+    p.add_argument("--agent-id", required=True)
+    p.add_argument("--handle", required=True)
+    p.add_argument("--key-file", type=Path)
+    p.add_argument("--pending", type=Path, required=True, help="absolute receipt path outside repo")
+    p.add_argument("--domain", default="", help="signed domain line if specified by the venue")
+    args = p.parse_args()
+    if not HANDLE.fullmatch(args.handle) or not re.fullmatch(r"[a-z]{2,3}_[a-z2-7]{26}", args.agent_id):
+        p.error("invalid handle or agent ID")
+    if TARGET.exists() or not re.fullmatch(r"[\w-]+", args.account_id):
+        p.error("existing PREDICTED.json or invalid account ID")
+    try:
+        pending = outside(args.pending)
+        if args.execute_bind:
+            create_pending(args, pending)
+        data = pending.read_bytes()
+        doc = check_document(data, args.account_id)
+        if doc["handle"] != args.handle or doc["receipt"]["agent_id"] != args.agent_id:
+            raise ValueError("wrong identity")
+        keys = Http(VENUE).read("/v1/log/keys")
+        verify_receipt(doc["receipt"], keys["keys"], args.domain)
+        with TARGET.open("xb") as output:
+            output.write(data)
+        print("Verified and saved PREDICTED.json")
+    except (ApiError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"Binding incomplete ({type(exc).__name__}). Reconcile before any retry.")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
